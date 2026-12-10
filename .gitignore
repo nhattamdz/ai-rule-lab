@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.pem
+*.key
+*.sqlite*
+*.db
+*.csv
+!thu_mau/demo_quotes.csv
+!thu_mau/demo_opportunities.csv
+playback*/
+data/
+*.zip
+bao_cao.json
