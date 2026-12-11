@@ -5,7 +5,8 @@ outbound messages are public market subscriptions and PING. It writes
 local audit data; no trades, private API credentials, or automatic uploads.
 On a detected integrity fault, reconnect rather than stitching a REST snapshot
 into the stream. A new connection generation requires a new valid book.
-Reconnect attempts are capped at five within the original deadline.
+A brief grace period allows market snapshots already in flight to land
+before reopening the socket. Reconnect attempts are capped at five.
 """
 import argparse
 from collections import Counter
@@ -54,6 +55,7 @@ def capture(args, connector=None):
     recoveries=0
     generation=0
     outage_since=None
+    fault_generation=None
     longest_recovery_ms=None
     book=Rebuilder(args.market_id,args.token)
 
@@ -77,6 +79,10 @@ def capture(args, connector=None):
                     anchor_deadline=next_ping-2
                     while not (reason:=stop_reason()):
                         now=time.monotonic()
+                        if (outage_since is not None and fault_generation==generation
+                                and now>=outage_since/1e9+.05):
+                            reconnect=True
+                            break
                         if now>=anchor_deadline and (book.session!=generation or book.book is None):
                             recovery['snapshot_timeout']+=1
                             reconnect=True
@@ -86,6 +92,8 @@ def capture(args, connector=None):
                             next_ping=now+10
                         remaining=min(args.duration-(now-start),next_ping-now,1.0)
                         if args.close_s is not None:remaining=min(remaining,args.close_s-time.time())
+                        if outage_since is not None and fault_generation==generation:
+                            remaining=min(remaining,outage_since/1e9+.05-now)
                         if remaining<=0:continue
                         try:frame=ws.recv(timeout=remaining)
                         except TimeoutError:stats['receive_idle']+=1;continue
@@ -109,13 +117,15 @@ def capture(args, connector=None):
                             if outage_since is not None and book.book is not None:
                                 elapsed=(mono-outage_since)//1000000
                                 longest_recovery_ms=max(longest_recovery_ms or 0,elapsed)
-                                stats['snapshots_after_reconnect']+=1
+                                kind=('snapshots_after_reconnect' if generation!=fault_generation
+                                      else 'snapshots_during_grace')
+                                stats[kind]+=1
                                 outage_since=None
                             if book.fault is not None:
                                 recovery[book.fault]+=1
-                                outage_since=mono if outage_since is None else outage_since
-                                reconnect=True
-                                break
+                                if outage_since is None:
+                                    outage_since=mono
+                                    fault_generation=generation
                         if reason or reconnect:break
             except (OSError, EOFError) as e:
                 stats['connection_errors']+=1
@@ -133,7 +143,9 @@ def capture(args, connector=None):
                 reason='reconnect_cap'
                 break
             recoveries+=1
-            if outage_since is None:outage_since=time.monotonic_ns()
+            if outage_since is None:
+                outage_since=time.monotonic_ns()
+                fault_generation=generation
             file.flush()
             if not stop_reason():time.sleep(.25)
     return dict(requested_seconds=args.duration,bins_with_valid_events=len(bins),
@@ -173,8 +185,13 @@ class Tests(unittest.TestCase):
             def send(self,msg):sent.append(json.loads(msg))
             def recv(self,timeout):
                 # Separate quote timestamps to exercise the offline writer.
+                event=next(self.events,None)
+                if event is None:
+                    time.sleep(timeout)
+                    raise TimeoutError()
                 time.sleep(.003)
-                return json.dumps(dict(next(self.events),timestamp=str(time.time_ns()//1000000)))
+                batch=event if isinstance(event,list) else [event]
+                return json.dumps([dict(x,timestamp=str(time.time_ns()//1000000)) for x in batch])
 
         def connector(*args,**kwargs):
             ws=FakeSocket()
@@ -195,6 +212,17 @@ class Tests(unittest.TestCase):
             replay=rebuild(args.out/'stream.jsonl',path/'replay','abc','9')
             self.assertEqual(replay['counts']['waiting_for_snapshot'],1)
             self.assertEqual(replay['quotes'],2)
+        sent.clear()
+        batches=iter([[snap,[gap,snap]]])
+        with TemporaryDirectory() as d:
+            path=Path(d)
+            args=SimpleNamespace(out=path/'raw',market_id='abc',token='9',
+                                 close_s=None,duration=10,max_events=3)
+            result=capture(args,connector)
+            self.assertEqual(result['reconnect_attempts'],0)
+            self.assertEqual(result['events']['snapshots_during_grace'],1)
+            self.assertFalse(result['recovery_pending'])
+            self.assertEqual(len(sent),1)
 
     def test_clock(self):
         e={'timestamp':'1780000000050'}
